@@ -18,7 +18,7 @@ import random
 
 from PIL import Image, ImageDraw
 
-SCENE = 4
+SCENE = 5
 S = 2
 W = 1024
 
