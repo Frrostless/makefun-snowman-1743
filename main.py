@@ -1,7 +1,9 @@
 """Snowman on His First Beach Job: The Melting Ice Cream Seller.
 
-One original square picture, drawn programmatically with PIL shapes at 2x
-supersampling and downscaled to 1024x1024, written to /output/entry.png.
+One original square picture, drawn programmatically with a pure-stdlib
+rasterizer (no PIL: the grader's python3 -P -s has no third-party packages)
+at 2x supersampling, box-downscaled to 1024x1024, PNG-encoded with
+zlib/struct, written to /output/entry.png.
 Deterministic, no network, no text, no logos, no known characters.
 
 Five compositions were built as five commits; SCENE picks the one drawn.
@@ -11,12 +13,215 @@ customer under a huge smug sun, sweat flying, meltwater pooling at his
 base, while he grins like everything is completely fine.
 """
 
-import io
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
+
+# --------------------------------------------------------------------------
+# Pure-stdlib rasterizer: a bytearray RGB canvas plus the small set of
+# shape primitives the scene uses (filled ellipse/circle, scanline
+# polygon, thick stamped line, rectangle / rounded rectangle, arc and
+# pieslice). Outlines are drawn as a slightly larger shape in the outline
+# colour under the fill. Gradients are row fills; "alpha" effects are
+# pre-mixed colours via lerp(). PNG output is zlib + struct only.
+# --------------------------------------------------------------------------
+
+class _Img:
+    LANCZOS = 1  # accepted for call compatibility; resize() box-filters
+
+    def __init__(self, w, h, color):
+        self.w, self.h = w, h
+        self.buf = bytearray(bytes(color) * (w * h))
+
+    @staticmethod
+    def new(mode, size, color):
+        return _Img(size[0], size[1], color)
+
+    def resize(self, size, resample=None):
+        """Exact 2x box downscale (the only resize the scene needs)."""
+        w, h = size
+        assert (self.w, self.h) == (2 * w, 2 * h)
+        src, sw = self.buf, self.w * 3
+        out = _Img(w, h, (0, 0, 0))
+        dst = out.buf
+        for y in range(h):
+            r0 = (2 * y) * sw
+            r1 = r0 + sw
+            o = y * w * 3
+            for x in range(w):
+                i = x * 6
+                j = o + x * 3
+                dst[j] = (src[r0 + i] + src[r0 + i + 3]
+                          + src[r1 + i] + src[r1 + i + 3] + 2) >> 2
+                dst[j + 1] = (src[r0 + i + 1] + src[r0 + i + 4]
+                              + src[r1 + i + 1] + src[r1 + i + 4] + 2) >> 2
+                dst[j + 2] = (src[r0 + i + 2] + src[r0 + i + 5]
+                              + src[r1 + i + 2] + src[r1 + i + 5] + 2) >> 2
+        return out
+
+    def to_png(self):
+        raw = bytearray()
+        stride = self.w * 3
+        for y in range(self.h):
+            raw.append(0)  # filter: none
+            raw += self.buf[y * stride:(y + 1) * stride]
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + chunk(b"IEND", b""))
+
+
+class _Draw:
+    def __init__(self, img):
+        self.img = img
+
+    # -- low level ------------------------------------------------------
+    def _span(self, y, x0, x1, col):
+        img = self.img
+        if y < 0 or y >= img.h:
+            return
+        x0 = max(0, x0)
+        x1 = min(img.w - 1, x1)
+        if x1 < x0:
+            return
+        i = (y * img.w + x0) * 3
+        img.buf[i:i + (x1 - x0 + 1) * 3] = col * (x1 - x0 + 1)
+
+    def _ellipse(self, cx, cy, rx, ry, col):
+        if rx <= 0 or ry <= 0:
+            return
+        col = bytes(col)
+        for y in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            t = (y - cy) / ry
+            if abs(t) > 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self._span(y, int(math.ceil(cx - dx)), int(math.floor(cx + dx)), col)
+
+    def _rect(self, x0, y0, x1, y1, col):
+        col = bytes(col)
+        for y in range(int(round(y0)), int(round(y1)) + 1):
+            self._span(y, int(round(x0)), int(round(x1)), col)
+
+    def _rrect(self, x0, y0, x1, y1, r, col):
+        r = max(0.0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+        self._rect(x0 + r, y0, x1 - r, y1, col)
+        self._rect(x0, y0 + r, x1, y1 - r, col)
+        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+            self._ellipse(cx, cy, r, r, col)
+
+    def _polygon(self, points, col):
+        col = bytes(col)
+        ys = [p[1] for p in points]
+        n = len(points)
+        for y in range(int(math.floor(min(ys))), int(math.ceil(max(ys))) + 1):
+            yc = y + 0.5
+            xs = []
+            for i in range(n):
+                x0, y0 = points[i]
+                x1, y1 = points[(i + 1) % n]
+                if (y0 <= yc < y1) or (y1 <= yc < y0):
+                    xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self._span(y, int(math.ceil(xs[i])),
+                           int(math.floor(xs[i + 1])), col)
+
+    def _stamp(self, cx, cy, r, col):
+        self._ellipse(cx, cy, r, r, col)
+
+    def _segment(self, x0, y0, x1, y1, r, col):
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(dist / max(1.0, r * 0.6)))
+        for i in range(steps + 1):
+            t = i / steps
+            self._stamp(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, col)
+
+    # -- scene-facing primitives ---------------------------------------
+    def rectangle(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        if outline:
+            self._rect(x0, y0, x1, y1, outline)
+            x0, y0, x1, y1 = x0 + width, y0 + width, x1 - width, y1 - width
+        if fill:
+            self._rect(x0, y0, x1, y1, fill)
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        if outline:
+            self._ellipse(cx, cy, rx, ry, outline)
+            rx, ry = rx - width, ry - width
+        if fill:
+            self._ellipse(cx, cy, rx, ry, fill)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None,
+                          width=1):
+        x0, y0, x1, y1 = box
+        if outline:
+            self._rrect(x0, y0, x1, y1, radius, outline)
+            x0, y0, x1, y1 = x0 + width, y0 + width, x1 - width, y1 - width
+            radius = max(0, radius - width)
+        if fill:
+            self._rrect(x0, y0, x1, y1, radius, fill)
+
+    def polygon(self, points, fill=None, outline=None, width=1):
+        if fill:
+            self._polygon(points, fill)
+        if outline:
+            self.line(list(points) + [points[0]], fill=outline, width=width)
+
+    def line(self, points, fill=None, width=1, joint=None):
+        r = max(0.5, width / 2)
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            self._segment(x0, y0, x1, y1, r, fill)
+
+    def arc(self, box, start, end, fill=None, width=1):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        sweep = (end - start) % 360
+        if sweep == 0:
+            sweep = 360
+        r = max(0.5, width / 2)
+        steps = max(8, int(math.radians(sweep) * max(rx, ry)
+                           / max(1.0, r * 0.6)))
+        for i in range(steps + 1):
+            a = math.radians(start + sweep * i / steps)
+            self._stamp(cx + rx * math.cos(a), cy + ry * math.sin(a), r, fill)
+
+    def pieslice(self, box, start, end, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        sweep = (end - start) % 360 or 360
+        points = [(cx, cy)]
+        steps = max(8, int(sweep / 3))
+        for i in range(steps + 1):
+            a = math.radians(start + sweep * i / steps)
+            points.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self._polygon(points, fill)
+
+
+class Image:
+    LANCZOS = _Img.LANCZOS
+    new = staticmethod(_Img.new)
+
+
+class ImageDraw:
+    @staticmethod
+    def Draw(img):
+        return _Draw(img)
 
 SCENE = 5
 S = 2
@@ -643,14 +848,8 @@ def main():
     img = img.resize((W, W), Image.LANCZOS)
     out = os.environ.get("OUTPUT_PATH", "/output/entry.png")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    buf = io.BytesIO()
-    img.save(buf, "PNG", optimize=True)
-    data = buf.getvalue()
-    if len(data) > 1024 * 1024:  # gate: at most 1 MiB
-        buf = io.BytesIO()
-        img.quantize(colors=256, method=Image.MEDIANCUT).save(buf, "PNG",
-                                                              optimize=True)
-        data = buf.getvalue()
+    data = img.to_png()
+    assert len(data) <= 1024 * 1024, "gate: at most 1 MiB"
     with open(out, "wb") as fh:
         fh.write(data)
 

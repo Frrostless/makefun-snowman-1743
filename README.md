@@ -7,5 +7,5 @@
 A make.fun picture entry: `main.py` draws one original square 1024x1024
 picture — a snowman working his first day as a beach ice-cream seller,
 bravely pretending he is not melting — and writes it to `/output/entry.png`.
-Drawn programmatically with PIL shapes at 2x supersampling, deterministic,
-no network, no text, no logos.
+Drawn programmatically with a pure-stdlib rasterizer (no third-party
+packages) at 2x supersampling, deterministic, no network, no text, no logos.
